@@ -1,7 +1,7 @@
 # Reproduction notebooks for the NWA 4587 paper: design
 
 Date: 2026-12-27. Target repository: `brendonhall/nwa4587-karak-paper`.
-Status: awaiting the user's approval.
+Status: approved by the user on 2026-12-27.
 
 ## Intent
 
@@ -152,7 +152,8 @@ The exact signatures are the builder's to settle.
 
 Today each stage module has `run(run, out, data)`, which computes, draws to a file
 and returns numbers, and a private `_draw`. Notebook 07 needs the figure object.
-Each stage that draws splits into two public functions: `compute(run, data) -> result`
+Each stage that draws splits into two public functions: `analyze(run, data) -> result`
+(named `analyze` because `fingerprints.compute(run)` already exists)
 (the analysis, a plain dataclass or dict) and one `figure_*(result, **style) ->
 matplotlib.figure.Figure` per figure. `run()` calls both and saves. The split exists
 because the analysis is slow (pyroxene about 60 s, TIMA about 114 s) and a notebook
@@ -223,7 +224,7 @@ A notebook never hard-codes the real sample's shape, tile count or phase count.
 
 Three PRs in `nwa4587-karak-paper`, in this order:
 
-1. `refactor: public compute and figure functions` (the refactor and its identity test).
+1. `refactor: public analyze and figure functions` (the refactor and its identity test).
 2. `feat: explore module and notebooks 01 to 06`, with `paper notebooks` and CI.
 3. `feat: figures notebook` (07) and the collaborator README.
 
