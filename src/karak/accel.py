@@ -116,3 +116,12 @@ def free_device_memory() -> None:
     import cupy
 
     cupy.get_default_memory_pool().free_all_blocks()
+
+
+def synchronize() -> None:
+    """Wait for queued work on the current CUDA device. No-op without CUDA."""
+    if not cuda_available():
+        return
+    import cupy
+
+    cupy.cuda.Device().synchronize()

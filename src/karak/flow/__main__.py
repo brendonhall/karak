@@ -18,6 +18,17 @@ QC_STAGE_TYPES = frozenset({
 })
 
 
+def _non_negative_seconds(text: str) -> float:
+    """argparse type for --profile-interval: seconds, zero or more."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
 def _positive_gb(text: str) -> float:
     """argparse type for --ram-budget/--gpu-budget: a number of GB above zero."""
     try:
@@ -123,6 +134,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Device memory to hold stage outputs between GPU steps before "
              "moving them to host memory (default: 80%% of free device "
              "memory at start). Used only when a node runs on cuda.",
+    )
+    run_parser.add_argument(
+        "--profile-interval", type=_non_negative_seconds, default=None, metavar="SECONDS",
+        help="Sampling period for the per-node profile in run.json "
+             "(memory, GPU use; default 0.1). 0 keeps phase timings "
+             "and CPU time but stops the sampler thread.",
     )
     run_parser.add_argument("--no-qc", action="store_true",
                             help="Skip QC figure sinks")
@@ -231,7 +248,8 @@ def main(argv: list[str] | None = None, reporter=None) -> int:
                   "no_qc": args.no_qc, "device": args.device,
                   "cache_compression": args.cache_compression,
                   "ram_budget_gb": args.ram_budget,
-                  "gpu_budget_gb": args.gpu_budget},
+                  "gpu_budget_gb": args.gpu_budget,
+                  "profile_interval": args.profile_interval},
         overrides=overrides,
     )
     summary = run_flow(
@@ -249,6 +267,7 @@ def main(argv: list[str] | None = None, reporter=None) -> int:
         workers=args.workers,
         skip_types=QC_STAGE_TYPES if args.no_qc else frozenset(),
         record=record,
+        profile_interval=args.profile_interval,
     )
     if reporter is None:
         print(f"run record: {record.path}")

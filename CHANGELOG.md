@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Every `karak run` profiles each step in `run.json` (record version 2):
+  phase times (`load_inputs`, `to_device`, `compute` with a device sync on
+  cuda, `to_host`, `cache_read`), the background cache-write time, CPU
+  seconds and effective cores for the process and its workers, peak and
+  net RSS, bytes copied to and from the device, and on cuda steps the
+  peak device memory, mean and maximum utilization, mean power and
+  energy. The record gets a `hardware` block (CPU, RAM, GPUs with
+  compute capability, driver and CUDA versions). A thread samples every
+  0.1 s; `--profile-interval 0` stops it. `karak profile RUN [RUN_B]`
+  prints a run's profile, or B's speedup over A for each step, and writes
+  `--json`/`--csv`. GPU access goes through a probe interface (NVML now;
+  another vendor adds a probe). New dependencies: `psutil`, and
+  `nvidia-ml-py` in the `cuda` extra.
+
 - The `paper` builtin flow carries the six hand steps of the published
   NWA 4587 analysis as nodes: `src_hires` (Ca and Mg at 1x), `names`,
   `oliv` (olivine threshold), `weath` (weathering GMM), `pyx` (1x

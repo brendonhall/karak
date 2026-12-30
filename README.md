@@ -136,6 +136,7 @@ karak schema                       # print every stage's parameter schema as JSO
 karak bench --builtin tiled --input DIR --out BASE \
     --config baseline --config workers=0   # per-node timing comparison
 karak bench --compare a.json b.json        # cross-machine table
+karak profile OUT_CPU OUT_CUDA             # per-step speedup from two run records
 ```
 
 Re-running a flow is cheap: every stage output is cached under

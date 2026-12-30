@@ -54,6 +54,8 @@ karak schema                                         # stage palette as JSON
 karak bench --builtin tiled --input DIR --out BASE \
     --config baseline --config workers=0   # per-node timing comparison
 karak bench --compare a.json b.json        # cross-machine table
+karak profile RUN [RUN_B] [--csv PATH]     # per-node profile, or B's speedup over A
+karak run ... --profile-interval 0         # no sampler thread (phase times stay)
 ```
 
 `python -m karak.flow {run|validate|schema}` mirrors the flow subcommands.
@@ -85,6 +87,9 @@ Three layers; each depends only on the one below it.
    in `apply_overrides` for run and bench: device first, then `--set`),
    `complete.py` (fill missing params from stage templates, v1 → v2),
    `record.py` (per-run `{out}/runs/<time>/flow.json` + `run.json`),
+   `profile.py` (the per-node profile and `hardware` block in `run.json`;
+   GPU access through a `GpuProbe`: NVML for NVIDIA, another vendor adds
+   a probe),
    `schema.py` (JSON Schema for flow files → `docs/flow.schema.json`,
    drift-tested; regenerate with `uv run python -m karak.flow.schema`
    after changing any stage's params),

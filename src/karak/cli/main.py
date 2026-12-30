@@ -4,7 +4,7 @@
     karak flow complete FLOW.json [-o OUT]          fill in missing params
     karak run (FLOW.json | --builtin NAME) --input DIR --out BASE
     karak validate (FLOW.json | --builtin NAME)
-    karak schema | bench | view
+    karak schema | bench | profile | view
 
 A flow JSON lists every parameter of every node; nothing comes from code.
 """
@@ -27,6 +27,7 @@ A pipeline is a flow JSON file that lists every parameter of every node.
   karak validate (FLOW.json | --builtin NAME)   check a flow without running it
   karak schema                                  stage palette (params, ports) as JSON
   karak bench ...                               time nodes across worker/device settings
+  karak profile RUN [RUN_B]                     per-node profile of a run, or B's speedup over A
   karak view BASE                               open a run's outputs in napari
 
 Run `karak COMMAND --help` for the options of a command.
@@ -77,6 +78,10 @@ def main(argv: list[str] | None = None) -> int:
         from karak.cli.bench import bench_main
 
         return bench_main(argv[1:])
+    if argv and argv[0] == "profile":
+        from karak.cli.profile import profile_main
+
+        return profile_main(argv[1:])
     if argv and argv[0] == "run":
         return _run_command(argv)
     if argv and argv[0] in _FLOW_COMMANDS:
