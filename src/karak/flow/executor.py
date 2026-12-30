@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -32,6 +33,7 @@ from karak.flow.cache import (
     recipe_hash,
     sweep_stale_tmp,
 )
+from karak.flow import profile
 from karak.flow.events import NullReporter, ParamValue, RunInfo
 from karak.flow.graph import Graph
 from karak.flow.validate import validate
@@ -248,6 +250,7 @@ def run(
     record=None,
     cache_compression: str = "lzf",
     gpu_budget: int | None = None,
+    profile_interval: float | None = None,
 ) -> dict:
     """Execute a flow.
 
@@ -261,6 +264,11 @@ def run(
     ``gpu_budget`` (bytes) caps the device outputs held between steps;
     ``None`` means 80 % of free device memory at run start. It applies only
     when a node runs on cuda.
+
+    With a ``record``, every node gets a performance profile (see
+    ``flow.profile``) and the record gets a ``hardware`` block.
+    ``profile_interval`` is the sampling period in seconds (``None``: the
+    default, 0.1 s; 0: phase timings only, no sampler thread).
     """
     if record is not None:
         record.start()
@@ -271,6 +279,7 @@ def run(
             workers=workers, skip_types=skip_types,
             ram_budget=ram_budget, record=record,
             cache_compression=cache_compression, gpu_budget=gpu_budget,
+            profile_interval=profile_interval,
         )
     except KeyboardInterrupt:
         if record is not None:
@@ -287,7 +296,8 @@ def run(
 
 def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
              reporter, workers, skip_types, ram_budget, record,
-             cache_compression="lzf", gpu_budget=None) -> dict:
+             cache_compression="lzf", gpu_budget=None,
+             profile_interval=None) -> dict:
     from karak.flow.budget import default_ram_budget
     from karak.stages.payloads import format_bytes
 
@@ -354,6 +364,24 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
         info = accel.device_memory_info()
         gpu_budget = None if info is None else int(0.8 * info[0])
 
+    probe = None
+    interval = (profile.DEFAULT_INTERVAL if profile_interval is None
+                else float(profile_interval))
+    if record is not None:
+        # GPU facts go in every record, so a cpu run can be set beside a
+        # cuda run of the same host; only cuda nodes sample the GPU.
+        hw_probe = profile.gpu_probe()
+        probe = hw_probe if uses_cuda else None
+        record.set(hardware=profile.hardware_info(hw_probe))
+
+    def _profiler(device: str):
+        if record is None:
+            return None
+        return profile.NodeProfile(probe, interval, device=device)
+
+    def _phase(prof, name):
+        return nullcontext() if prof is None else prof.phase(name)
+
     if not cache:
         budget = None
     else:
@@ -392,6 +420,7 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
                 _emit(reporter, "log", "info", line)
             _writer_call(writer.check)
 
+    prof = None   # the running node's profile; stopped on every exit
     try:
         for node_id in _topo_order(graph):
             _drain_writer_log()
@@ -416,6 +445,10 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
 
             is_sink = not cls.OUTPUTS
             started = time.monotonic()
+            placement = str(params.get("device", "cpu"))
+            prof = _profiler(placement)
+            if prof is not None:
+                prof.start()
             cached_hit = (
                 cache
                 and not is_sink
@@ -435,11 +468,12 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
                 # upstream refcounts still must fall so payloads are evicted.
                 for edge in graph.in_edges(node_id):
                     store.release(edge.src.node, edge.src.port)
-                outputs = {
-                    port.name: load_payload(node_hash, port.name, cache_dir)
-                    for port in cls.OUTPUTS
-                    if consumers.get((node_id, port.name), 0) > 0
-                }
+                with _phase(prof, "cache_read"):
+                    outputs = {
+                        port.name: load_payload(node_hash, port.name, cache_dir)
+                        for port in cls.OUTPUTS
+                        if consumers.get((node_id, port.name), 0) > 0
+                    }
                 summaries = {
                     port.name: load_summary(node_hash, port.name, cache_dir)
                     or (_summarize(outputs[port.name]) if port.name in outputs
@@ -447,16 +481,29 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
                     for port in cls.OUTPUTS
                 }
             else:
-                placement = str(params.get("device", "cpu"))
                 inputs = {}
                 for e in graph.in_edges(node_id):
-                    payload = store.get(e.src.node, e.src.port)
+                    with _phase(prof, "load_inputs"):
+                        payload = store.get(e.src.node, e.src.port)
                     try:
-                        inputs[e.dst.port] = payload.to(placement)
+                        if prof is not None and payload.device != placement:
+                            host, dev = _payload_nbytes(payload)
+                            if placement == "cpu":
+                                prof.add_bytes("to_host", dev)
+                            else:
+                                prof.add_bytes("to_device", host)
+                        moves = payload.device != placement
+                        with _phase(prof if moves else None,
+                                    "to_host" if placement == "cpu"
+                                    else "to_device"):
+                            inputs[e.dst.port] = payload.to(placement)
+                            if prof is not None and placement == "cuda":
+                                accel.synchronize()
                     except Exception as exc:   # StageError, CuPy out of memory
                         _emit(reporter, "node_failed", node_id, str(exc))
                         if record is not None:
-                            record.node(node_id, status="failed", error=str(exc))
+                            record.node(node_id, status="failed", error=str(exc),
+                                        profile=prof.finish())
                         raise FlowError(
                             f"node {node_id!r} ({node.type}): {exc}") from exc
                 stage = cls()
@@ -465,15 +512,26 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
                 stage.node_id = node_id
                 reporter.node_started(node_id, cls.label or cls.id)
                 try:
-                    outputs = stage.run(inputs, params)
+                    with _phase(prof, "compute"):
+                        outputs = stage.run(inputs, params)
+                        if prof is not None and placement == "cuda":
+                            accel.synchronize()
                 except Exception as exc:
                     _emit(reporter, "node_failed", node_id, str(exc))
                     if record is not None:
-                        record.node(node_id, status="failed", error=str(exc))
+                        record.node(node_id, status="failed", error=str(exc),
+                                    profile=prof.finish())
                     raise FlowError(f"node {node_id!r} ({node.type}): {exc}") from exc
                 # The writer and summary() see host copies; the store keeps
                 # the outputs where the stage made them.
-                host_outputs = {name: p.to("cpu") for name, p in outputs.items()}
+                with _phase(prof, "to_host"):
+                    if prof is not None:
+                        for p in outputs.values():
+                            if p.device != "cpu":
+                                prof.add_bytes("to_host", _payload_nbytes(p)[1])
+                        p = None   # no reference may keep a device array alive
+                    host_outputs = {name: p.to("cpu")
+                                    for name, p in outputs.items()}
                 summaries = {name: _summarize(p) for name, p in host_outputs.items()}
                 if cache and not is_sink:
                     upstream = _upstream_recipes(graph, node_id, hashes)
@@ -500,6 +558,7 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
                     node_id,
                     status="cached" if cached_hit else "ran",
                     seconds=round(elapsed, 3),
+                    **({} if prof is None else {"profile": prof.finish()}),
                     outputs={
                         port: {
                             "file": (str(payload_path(node_hash, port, cache_dir))
@@ -548,7 +607,14 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
                     seconds for label, seconds in writer.per_label.items()
                     if label.startswith(node_id + ".")
                 )
+            if record is not None:
+                record.node_profiles({
+                    node_id: {"cache_write_seconds":
+                              round(entry["write_seconds"], 4)}
+                    for node_id, entry in summary.items()})
     finally:
+        if prof is not None:
+            prof.stop()   # a failure or Ctrl-C mid-node leaves no sampler
         if uses_cuda:
             accel.free_device_memory()   # return the pool's blocks
 

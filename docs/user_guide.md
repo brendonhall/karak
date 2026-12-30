@@ -492,9 +492,11 @@ karak run (FLOW.json | --builtin global|tiled|tiled-rare|stepwise)
           --input DIR --out BASE [--work DIR] [--no-cache] [--no-qc]
           [--cache-compression lzf|gzip|none] [--ram-budget GB] [--gpu-budget GB]
           [--set NODE.PARAM=VALUE ...] [--device cpu|cuda] [--workers N] [--plain]
+          [--profile-interval SECONDS]
 karak validate (FLOW.json | --builtin NAME)
 karak schema
 karak bench ...
+karak profile RUN [RUN_B] [--json PATH] [--csv PATH]
 karak view BASE
 ```
 
@@ -517,6 +519,52 @@ log), the same information prints as plain lines.
 
 `karak run` exits with 1 when a step fails and with 130 on Ctrl-C;
 completed steps stay cached.
+
+### Profiling
+
+Every `karak run` writes a performance profile for each step into
+`run.json` (record version 2). The profile holds:
+
+- `wall_seconds` and the time of each phase: `load_inputs` (fetch the
+  inputs from memory or the cache), `to_device` (copy the inputs to the
+  step's device), `compute` (the stage itself; on cuda the time includes
+  a device sync, so it covers all queued GPU work), `to_host` (copy the
+  outputs to host memory for the cache and the summaries), and
+  `cache_read` for a cache hit;
+- `cache_write_seconds`: the background writer's time for the step's
+  outputs (it overlaps the next steps);
+- `cpu_seconds` for this process and its worker processes (live ones
+  and the ones that exited during the step), and `effective_cores` (CPU
+  seconds divided by wall seconds);
+- `rss_peak_bytes` and `rss_delta_bytes` for the process tree (shared
+  pages count once per process);
+- `transfer_bytes` copied to and from the device;
+- on cuda steps, a `gpu` block: peak device memory (this process with its
+  CUDA context of a few hundred MB, the whole device, and the CuPy pool),
+  mean and maximum utilization, mean power, and energy in joules.
+  Utilization, power, energy and the whole-device memory cover every
+  process on the GPU, the desktop included. NVML updates utilization and
+  the energy counter at its own rate, so a step shorter than about a
+  second gets coarse values.
+
+A background thread samples memory and the GPU every 0.1 s.
+`--profile-interval 0` stops it; the phase times, CPU time and the
+start and end memory stay. The profile and the device syncs exist only in
+runs with a record (`karak run`); `karak bench` keeps its own timing. The
+record also gets a `hardware` block: CPU model, core counts, RAM, and for
+each GPU its name, memory, compute capability, driver, CUDA versions and
+PCIe link. GPU data comes from NVML (`nvidia-ml-py`, in the `cuda`
+extra); without NVML only device memory is read. The probe interface in
+`karak.flow.profile` takes other vendors (such as AMD through `amdsmi`)
+without changes to the record.
+
+`karak profile RUN` prints one run's profile as a table. `karak profile
+RUN_A RUN_B` prints the speedup of B over A for each step (A time divided
+by B time) and the total over the steps that ran in both. A cache hit has
+no speedup, so compare runs made with `--no-cache`. `RUN` is a record
+directory, its `run.json`, or an `--out` base (its latest run).
+`--json` and `--csv` write the rows, with both hardware blocks in the
+JSON, for comparisons across machines.
 
 To inspect the outputs of the load through fingerprint steps, open them in
 napari (install the extra once with `uv sync --extra view`):

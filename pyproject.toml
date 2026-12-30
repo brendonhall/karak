@@ -12,6 +12,7 @@ dependencies = [
     "matplotlib>=3.10.8",
     "medpy>=0.5.2",
     "numpy>=2.4.0",
+    "psutil>=5.9",
     "pyyaml>=6.0",
     "scipy>=1.14.0",
     "scikit-image>=0.26.0",
@@ -24,6 +25,7 @@ cuda = [
     "cupy-cuda12x>=13",
     "cuml-cu12>=25.2",
     "cucim-cu12>=25.2",
+    "nvidia-ml-py>=12",
 ]
 view = [
     "napari[pyqt6]>=0.5",

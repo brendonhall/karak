@@ -7,7 +7,9 @@
 - ``run.json``: status, times, argv, token values, runtime settings,
   overrides, software versions (karak, git commit, libraries, host), and
   per node the resolved params, recipe hash, status, time, and output files
-  with their summaries.
+  with their summaries; since record version 2 also a ``hardware`` block
+  (CPU, RAM, GPUs) and per executed or cached node a ``profile`` (phase
+  times, CPU time, memory peaks, transfers, GPU use; see ``flow.profile``).
 
 ``run.json`` is written when the run starts and rewritten as nodes finish,
 so a failed or interrupted run leaves a record too. ``{out}/runs/latest``
@@ -25,7 +27,7 @@ from pathlib import Path
 from karak.flow.graph import Graph
 from karak.provenance import get_software_versions, git_info, host_info, karak_version
 
-RECORD_VERSION = 1
+RECORD_VERSION = 2
 
 
 def _now() -> str:
@@ -134,6 +136,20 @@ class RunRecord:
                 for k, v in params.items()
             }
         self.data["nodes"].setdefault(node_id, {}).update(fields)
+        self._save()
+
+    def set(self, **fields) -> None:
+        """Merge top-level ``fields`` (such as ``hardware``) and save."""
+        self.data.update(fields)
+        self._save()
+
+    def node_profiles(self, fields: dict[str, dict]) -> None:
+        """Merge ``fields[node_id]`` into each node's profile (nodes
+        without a profile are left alone), then save once."""
+        for node_id, extra in fields.items():
+            prof = self.data["nodes"].get(node_id, {}).get("profile")
+            if prof is not None:
+                prof.update(extra)
         self._save()
 
     def finish(self, status: str, error: str | None = None) -> None:
