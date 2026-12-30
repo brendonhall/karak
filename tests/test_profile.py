@@ -212,3 +212,111 @@ def test_profile_command_on_an_old_record(tmp_path):
     (tmp_path / "run.json").write_text(json.dumps(
         {"record_version": 1, "nodes": {"a": {"status": "ran", "seconds": 1}}}))
     assert main(["profile", str(tmp_path)]) == 1
+
+
+# ------------------------------------------------- review fixes (2026-12-30)
+
+from test_executor import (  # noqa: E402,F401 (fixtures)
+    _device_chain, _device_stages, _fake_stages, fake_cuda)
+
+
+def _record_for(graph, tmp_path):
+    return RunRecord(str(tmp_path / "o"), graph, argv=[], source="test",
+                     tokens={}, settings={}, overrides={})
+
+
+def _sampler_threads():
+    import threading
+
+    return [t for t in threading.enumerate()
+            if t.name == "karak-profile" and t.is_alive()]
+
+
+def test_device_copies_are_counted_by_direction(
+        tmp_path, fake_cuda, _device_stages, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(accel, "synchronize", lambda: None)
+    monkeypatch.setattr(profile, "gpu_probe", lambda: FakeProbe())
+    graph = _device_chain(n=64)
+    record = _record_for(graph, tmp_path)
+    run(graph, out_base=str(tmp_path / "o"), work_dir=str(tmp_path / "w"),
+        cache=False, record=record, profile_interval=0)
+    nodes = json.loads((record.path / "run.json").read_text())["nodes"]
+    nbytes = 64 * 64 * 4
+    d1, s = nodes["d1"]["profile"], nodes["s"]["profile"]
+    assert d1["transfer_bytes"] == {"to_device": nbytes, "to_host": nbytes}
+    assert "to_device" in d1["phases"] and "gpu" in d1
+    # the host step reads d2's device output: a device-to-host copy
+    assert s["transfer_bytes"]["to_host"] == nbytes
+    assert "to_host" in s["phases"] and "to_device" not in s["phases"]
+    assert "gpu" not in s
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+def test_no_sampler_thread_survives_a_failed_node(
+        tmp_path, scene_dir, monkeypatch, error):  # noqa: F811
+    from karak.stages import registry
+
+    def boom(self, inputs, params):
+        time.sleep(0.05)
+        raise error("boom")
+
+    monkeypatch.setattr(registry.get("pca"), "apply", boom)
+    graph = _test_graph(scene_dir)
+    record = _record_for(graph, tmp_path)
+    with pytest.raises((KeyboardInterrupt, Exception)):
+        run(graph, input_path=str(scene_dir[0]), out_base=str(tmp_path / "o"),
+            work_dir=str(tmp_path / "w"), record=record, profile_interval=0.01)
+    assert _sampler_threads() == []
+
+
+def test_no_sampler_thread_survives_a_cache_read_error(
+        tmp_path, scene_dir, monkeypatch):  # noqa: F811
+    import karak.flow.executor as executor
+
+    graph = _test_graph(scene_dir)
+    kw = dict(input_path=str(scene_dir[0]), out_base=str(tmp_path / "o"),
+              work_dir=str(tmp_path / "w"), profile_interval=0.01)
+    run(graph, record=_record_for(graph, tmp_path), **kw)
+
+    def broken(*a, **k):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(executor, "load_payload", broken)
+    with pytest.raises(OSError):
+        run(graph, record=_record_for(graph, tmp_path), **kw)
+    assert _sampler_threads() == []
+
+
+def _burn(seconds):
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < seconds:
+        sum(range(1000))
+    return seconds
+
+
+def test_worker_cpu_counts_without_the_sampler():
+    """Pool workers that exit inside the node still count (forkserver)."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+
+    prof = profile.NodeProfile(None, interval=0)
+    prof.start()
+    with ProcessPoolExecutor(2, mp_context=mp.get_context("forkserver")) as ex:
+        list(ex.map(_burn, [0.4, 0.4]))
+    out = prof.finish()
+    assert out["cpu_seconds"] > 0.6
+
+
+def test_compare_warns_when_the_work_differs():
+    from karak.cli.profile import workload_warnings
+
+    a = {"tokens": {"input": "x"}, "flow": {"source": "builtin:tiled"},
+         "nodes": {"n": {"params": {"k": 1, "device": "cpu"}}}}
+    b = {"tokens": {"input": "x"}, "flow": {"source": "builtin:tiled"},
+         "nodes": {"n": {"params": {"k": 1, "device": "cuda"}}}}
+    assert workload_warnings(a, b) == []
+    b["tokens"]["input"] = "y"
+    b["nodes"]["n"]["params"]["k"] = 2
+    warnings = workload_warnings(a, b)
+    assert warnings[0] == "inputs differ: x vs y"
+    assert warnings[1] == "n: params differ beyond device: k"

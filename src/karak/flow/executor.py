@@ -420,6 +420,7 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
                 _emit(reporter, "log", "info", line)
             _writer_call(writer.check)
 
+    prof = None   # the running node's profile; stopped on every exit
     try:
         for node_id in _topo_order(graph):
             _drain_writer_log()
@@ -491,7 +492,8 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
                                 prof.add_bytes("to_host", dev)
                             else:
                                 prof.add_bytes("to_device", host)
-                        with _phase(prof, "to_device"):
+                        with _phase(prof, "to_host" if placement == "cpu"
+                                    else "to_device"):
                             inputs[e.dst.port] = payload.to(placement)
                             if prof is not None and placement == "cuda":
                                 accel.synchronize()
@@ -603,11 +605,14 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
                     seconds for label, seconds in writer.per_label.items()
                     if label.startswith(node_id + ".")
                 )
-                if record is not None:
-                    record.node_profile(
-                        node_id, cache_write_seconds=round(
-                            entry["write_seconds"], 4))
+            if record is not None:
+                record.node_profiles({
+                    node_id: {"cache_write_seconds":
+                              round(entry["write_seconds"], 4)}
+                    for node_id, entry in summary.items()})
     finally:
+        if prof is not None:
+            prof.stop()   # a failure or Ctrl-C mid-node leaves no sampler
         if uses_cuda:
             accel.free_device_memory()   # return the pool's blocks
 

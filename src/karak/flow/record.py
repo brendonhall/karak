@@ -143,12 +143,14 @@ class RunRecord:
         self.data.update(fields)
         self._save()
 
-    def node_profile(self, node_id: str, **fields) -> None:
-        """Merge ``fields`` into a node's profile, if it has one, and save."""
-        prof = self.data["nodes"].get(node_id, {}).get("profile")
-        if prof is not None:
-            prof.update(fields)
-            self._save()
+    def node_profiles(self, fields: dict[str, dict]) -> None:
+        """Merge ``fields[node_id]`` into each node's profile (nodes
+        without a profile are left alone), then save once."""
+        for node_id, extra in fields.items():
+            prof = self.data["nodes"].get(node_id, {}).get("profile")
+            if prof is not None:
+                prof.update(extra)
+        self._save()
 
     def finish(self, status: str, error: str | None = None) -> None:
         if status == "interrupted":

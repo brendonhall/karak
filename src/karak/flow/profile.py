@@ -38,11 +38,12 @@ class GpuProbe(Protocol):
         """One dict per device: name, memory, driver and architecture."""
 
     def sample(self, pids: set[int]) -> dict:
-        """Device 0 now: used_bytes, process_bytes (None if unknown),
-        util_percent and power_watts (None if unknown)."""
+        """The run's device now: used_bytes (whole device),
+        process_bytes (these pids, CUDA context included; None if
+        unknown), util_percent (whole device) and power_watts."""
 
     def energy_mj(self) -> float | None:
-        """Device 0 energy counter in millijoules, or None."""
+        """The run's device energy counter in millijoules, or None."""
 
 
 class NvmlProbe:
@@ -55,7 +56,20 @@ class NvmlProbe:
 
         pynvml.nvmlInit()
         self._nvml = pynvml
-        self._handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        self._handle = self._current_device_handle()
+
+    def _current_device_handle(self):
+        """NVML numbers GPUs by PCI bus, CUDA by speed and
+        CUDA_VISIBLE_DEVICES: match the current CUDA device by bus ID."""
+        n = self._nvml
+        try:
+            import cupy
+
+            dev = cupy.cuda.runtime.getDevice()
+            bus = cupy.cuda.runtime.deviceGetPCIBusId(dev)
+            return n.nvmlDeviceGetHandleByPciBusId(bus.encode())
+        except Exception:
+            return n.nvmlDeviceGetHandleByIndex(0)
 
     def _safe(self, fn, *args):
         try:
@@ -241,70 +255,51 @@ def hardware_info(probe: GpuProbe | None) -> dict:
 class _ProcessTree:
     """CPU time and resident memory of this process and its children.
 
-    Children (joblib and loky workers) are tracked by pid while the node
-    runs, so a worker that exits between samples keeps its last CPU time.
+    CPU time is a snapshot sum over the live tree of each process's own
+    time plus the time of the children it has reaped. A worker that
+    starts and exits inside a node (a ProcessPoolExecutor under the
+    forkserver, a loky worker) lands in its parent's reaped-children
+    time, so the difference of two snapshots counts it once, with or
+    without the sampler thread.
     """
 
     def __init__(self):
         import psutil
 
-        self._psutil = psutil
         self._me = psutil.Process()
-        self._children: dict[tuple[int, float], float] = {}
-        self._baseline_children: dict[tuple[int, float], float] = {}
 
-    def _child_cpu(self) -> dict[tuple[int, float], float]:
-        out = {}
+    def _procs(self):
         try:
-            kids = self._me.children(recursive=True)
+            return [self._me, *self._me.children(recursive=True)]
         except Exception:
-            return out
-        for kid in kids:
+            return [self._me]
+
+    def cpu_total(self) -> float:
+        total = 0.0
+        for proc in self._procs():
             try:
-                t = kid.cpu_times()
-                out[(kid.pid, kid.create_time())] = t.user + t.system
+                t = proc.cpu_times()
+                total += t.user + t.system + t.children_user + t.children_system
             except Exception:
                 continue
-        return out
-
-    def _own_cpu(self) -> float:
-        t = self._me.cpu_times()
-        return t.user + t.system + t.children_user + t.children_system
+        return total
 
     def start(self) -> None:
-        self._baseline_children = self._child_cpu()
-        self._children = dict(self._baseline_children)
-        self._own_start = self._own_cpu()
+        self._cpu_start = self.cpu_total()
 
     def poll(self) -> tuple[int, set[int]]:
-        """Update child CPU times; return (tree RSS bytes, tree pids)."""
-        pids = {self._me.pid}
-        rss = 0
-        try:
-            rss = self._me.memory_info().rss
-        except Exception:
-            pass
-        try:
-            kids = self._me.children(recursive=True)
-        except Exception:
-            kids = []
-        for kid in kids:
+        """(tree RSS bytes, tree pids) now."""
+        rss, pids = 0, set()
+        for proc in self._procs():
             try:
-                with kid.oneshot():
-                    rss += kid.memory_info().rss
-                    t = kid.cpu_times()
-                    self._children[(kid.pid, kid.create_time())] = (
-                        t.user + t.system)
-                pids.add(kid.pid)
+                rss += proc.memory_info().rss
+                pids.add(proc.pid)
             except Exception:
                 continue
         return rss, pids
 
     def cpu_seconds(self) -> float:
-        own = self._own_cpu() - self._own_start
-        kids = sum(v - self._baseline_children.get(k, 0.0)
-                   for k, v in self._children.items())
-        return own + kids
+        return max(0.0, self.cpu_total() - self._cpu_start)
 
 
 class NodeProfile:
@@ -380,11 +375,16 @@ class NodeProfile:
                                             name="karak-profile")
             self._thread.start()
 
-    def finish(self) -> dict:
-        wall = time.perf_counter() - self._t0
+    def stop(self) -> None:
+        """Stop the sampler thread; safe to call more than once."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
+            self._thread = None
+
+    def finish(self) -> dict:
+        wall = time.perf_counter() - self._t0
+        self.stop()
         self._sample()
         rss_end, _ = self._tree.poll()
         cpu = self._tree.cpu_seconds()

@@ -533,17 +533,24 @@ Every `karak run` writes a performance profile for each step into
   `cache_read` for a cache hit;
 - `cache_write_seconds`: the background writer's time for the step's
   outputs (it overlaps the next steps);
-- `cpu_seconds` for this process and its worker processes, and
-  `effective_cores` (CPU seconds divided by wall seconds);
+- `cpu_seconds` for this process and its worker processes (live ones
+  and the ones that exited during the step), and `effective_cores` (CPU
+  seconds divided by wall seconds);
 - `rss_peak_bytes` and `rss_delta_bytes` for the process tree (shared
   pages count once per process);
 - `transfer_bytes` copied to and from the device;
-- on cuda steps, a `gpu` block: peak device memory (this process, the
-  whole device, and the CuPy pool), mean and maximum utilization, mean
-  power, and energy in joules.
+- on cuda steps, a `gpu` block: peak device memory (this process with its
+  CUDA context of a few hundred MB, the whole device, and the CuPy pool),
+  mean and maximum utilization, mean power, and energy in joules.
+  Utilization, power, energy and the whole-device memory cover every
+  process on the GPU, the desktop included. NVML updates utilization and
+  the energy counter at its own rate, so a step shorter than about a
+  second gets coarse values.
 
 A background thread samples memory and the GPU every 0.1 s.
-`--profile-interval 0` stops it; the phase times and CPU time stay. The
+`--profile-interval 0` stops it; the phase times, CPU time and the
+start and end memory stay. The profile and the device syncs exist only in
+runs with a record (`karak run`); `karak bench` keeps its own timing. The
 record also gets a `hardware` block: CPU model, core counts, RAM, and for
 each GPU its name, memory, compute capability, driver, CUDA versions and
 PCIe link. GPU data comes from NVML (`nvidia-ml-py`, in the `cuda`

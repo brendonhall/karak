@@ -67,8 +67,10 @@ def node_rows(data: dict) -> list[dict]:
             "rss_peak_gb": _gb(prof.get("rss_peak_bytes")),
             "h2d_gb": _gb((prof.get("transfer_bytes") or {}).get("to_device")),
             "d2h_gb": _gb((prof.get("transfer_bytes") or {}).get("to_host")),
-            "gpu_peak_gb": _gb(gpu.get("process_peak_bytes")
-                               or gpu.get("used_peak_bytes")),
+            # this process when NVML lists it, else the whole device
+            "gpu_peak_gb": _gb(gpu["process_peak_bytes"]
+                               if gpu.get("process_peak_bytes") is not None
+                               else gpu.get("used_peak_bytes")),
             "gpu_util_pct": gpu.get("util_mean_percent"),
             "gpu_energy_j": gpu.get("energy_joules"),
         })
@@ -123,6 +125,31 @@ def totals(rows: list[dict]) -> dict:
             "wall_b_s": round(wall_b, 3), "speedup_wall": _ratio(wall_a, wall_b)}
 
 
+def workload_warnings(a: dict, b: dict) -> list[str]:
+    """Reasons the two runs may not be the same work."""
+    out = []
+    in_a = (a.get("tokens") or {}).get("input")
+    in_b = (b.get("tokens") or {}).get("input")
+    if in_a != in_b:
+        out.append(f"inputs differ: {in_a} vs {in_b}")
+    fa = (a.get("flow") or {}).get("source")
+    fb = (b.get("flow") or {}).get("source")
+    if fa != fb:
+        out.append(f"flows differ: {fa} vs {fb}")
+    na, nb = a.get("nodes", {}), b.get("nodes", {})
+    for node_id in na.keys() & nb.keys():
+        pa = {k: v for k, v in (na[node_id].get("params") or {}).items()
+              if k != "device"}
+        pb = {k: v for k, v in (nb[node_id].get("params") or {}).items()
+              if k != "device"}
+        if pa and pb and pa != pb:
+            keys = sorted(k for k in pa.keys() | pb.keys()
+                          if pa.get(k) != pb.get(k))
+            out.append(f"{node_id}: params differ beyond device: "
+                       + ", ".join(keys))
+    return out
+
+
 def hardware_line(data: dict) -> str:
     hw = data.get("hardware") or {}
     cpu = (hw.get("cpu") or {}).get("model") or "unknown cpu"
@@ -167,6 +194,8 @@ def render_compare(pa: Path, a: dict, pb: Path, b: dict, rows: list[dict]) -> No
     console = Console()
     console.print(f"A {pa.parent.name}: {hardware_line(a)}")
     console.print(f"B {pb.parent.name}: {hardware_line(b)}")
+    for line in workload_warnings(a, b):
+        console.print(f"[yellow]warning:[/yellow] {line}")
     table = Table(title="speedup of B over A (A time / B time)")
     cols = [("node", "node"), ("device_a", "dev A"), ("device_b", "dev B"),
             ("wall_a_s", "wall A s"), ("wall_b_s", "wall B s"),
@@ -236,6 +265,7 @@ def profile_main(argv: list[str] | None = None) -> int:
     render_compare(pa, a, pb, b, rows)
     _write(rows, json_path=args.json, csv_path=args.csv,
            meta={"run_a": str(pa), "run_b": str(pb),
+                 "warnings": workload_warnings(a, b),
                  "hardware_a": a.get("hardware"),
                  "hardware_b": b.get("hardware"), "totals": totals(rows)})
     return 0
