@@ -492,7 +492,9 @@ def _execute(graph: Graph, *, input_path, out_base, work_dir, cache,
                                 prof.add_bytes("to_host", dev)
                             else:
                                 prof.add_bytes("to_device", host)
-                        with _phase(prof, "to_host" if placement == "cpu"
+                        moves = payload.device != placement
+                        with _phase(prof if moves else None,
+                                    "to_host" if placement == "cpu"
                                     else "to_device"):
                             inputs[e.dst.port] = payload.to(placement)
                             if prof is not None and placement == "cuda":
